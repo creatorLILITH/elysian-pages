@@ -222,6 +222,8 @@ app.post("/add-to-library", async (req, res) => {
 
 app.post(
   "/upload-book",
+  requireSupabaseUser,
+  requireAdmin,
   upload.fields([
     { name: "book", maxCount: 1 },
     { name: "cover", maxCount: 1 },
@@ -231,9 +233,62 @@ app.post(
     let coverPath = null;
 
     try {
-      const { title, author, category } = req.body;
-      const bookFile = req.files?.book?.[0];
-      const coverFile = req.files?.cover?.[0];
+      const { title,author,category }=req.body;
+      const subcategory=req.body.subcategory||null;
+      let genreTags=[];
+      try{
+        genreTags=JSON.parse(req.body.genre_tags||"[]");
+      }
+      catch{
+        return res.status(400).json({
+          error:"Invalid genre tags format.",
+        });
+      }
+      const allowedSubgenres={
+        "Fiction":["Fantasy","Mystery","Crime Fiction","Thriller & Suspense",
+          "Horror","Romance","Science Fiction","Historical Fiction","Adventure",
+          "Literary Fiction",
+        ],
+        "Non-Fiction":["History","Politics & International Relations",
+          "Psychology","Philosophy","Self-Development","Biography & Memoir",
+          "Economics",
+        ],
+        "Technology, Science and Academics":[],
+      };
+      if(!Object.prototype.hasOwnProperty.call(allowedSubgenres,category)){
+        return res.status(400).json({
+          error:"Invalid main genre.",
+        });
+      }
+      if(category==="Technology, Science and Academics"
+        ?subcategory!==null
+        :!allowedSubgenres[category].includes(subcategory)
+      ){
+        return res.status(400).json({
+          error:"Invalid subgenre for the selected main genre.",
+        });
+      }
+      if(!Array.isArray(genreTags)||genreTags.some(tag=>typeof tag !=="string"||!tag.trim())||
+          new Set(genreTags).size!==genreTags.length){
+            return res.status(400).json({
+              error:"Invalid or duplicate genre tags.",
+            });
+          }
+      if(genreTags.length>0){
+        const tagResult=await pool.query(
+          `SELECT name
+          FROM public.genre_tag_catalog
+          WHERE name=ANY($1::text[])`,
+          [genreTags]
+        );
+        if (tagResult.rows.length!==genreTags.length){
+          return res.status(400).json({
+            error:"One or more selected tags are not approved.",
+          });
+        }
+      }
+      const bookFile=req.files?.book?.[0];
+      const coverFile=req.files?.cover?.[0];
 
       if (!bookFile || !coverFile) {
         return res.status(400).json({
@@ -299,22 +354,13 @@ app.post(
       const fileUrl = publicBookUrlData.publicUrl;
       const coverUrl = publicCoverUrlData.publicUrl;
 
-      await pool.query(
-        `INSERT INTO library_books
-          (title, author, category, file_url, cover_url,
-           uploaded_by, is_public, is_archived)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [
-          title,
-          author,
-          category,
-          fileUrl,
-          coverUrl,
-          null,
-          true,
-          false,
-        ]
-      );
+      await pool.query(`INSERT INTO library_books
+        (title, author, category, subcategory, genre_tags, file_url,
+        cover_url, uploaded_by, is_public, is_archived)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [title,author,category,subcategory,genreTags,fileUrl,
+        coverUrl,null,true,false,
+      ]);
 
       return res.json({
         message: "Book uploaded successfully",
@@ -347,7 +393,8 @@ app.post(
 
 /* ---------------- EXISTING PUBLIC-BOOK DELETE ---------------- */
 
-app.delete("/delete-book/:id",async(req,res)=>{
+app.delete("/delete-book/:id",requireSupabaseUser,
+  requireAdmin,async(req,res)=>{
   try{
     const {id}=req.params;
     //1.Retrieve the book before deleting its database record.
@@ -493,6 +540,77 @@ if (pathsToRemove.length > 0) {
     });
   }
 });
+
+/* ---------------- UPDATE PUBLIC-BOOK GENRE TAGS ---------------- */
+
+app.put(
+  "/books/:id/tags",
+  requireSupabaseUser,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { genre_tags } = req.body;
+
+      // Validate the submitted tags.
+      if (
+        !Array.isArray(genre_tags) ||
+        genre_tags.some(
+          (tag) => typeof tag !== "string" || !tag.trim()
+        ) ||
+        new Set(genre_tags).size !== genre_tags.length
+      ) {
+        return res.status(400).json({
+          error: "Invalid or duplicate genre tags.",
+        });
+      }
+
+      // Confirm that every tag belongs to the approved catalogue.
+      if (genre_tags.length > 0) {
+        const tagResult = await pool.query(
+          `SELECT name
+           FROM public.genre_tag_catalog
+           WHERE name = ANY($1::text[])`,
+          [genre_tags]
+        );
+
+        if (tagResult.rows.length !== genre_tags.length) {
+          return res.status(400).json({
+            error: "One or more selected tags are not approved.",
+          });
+        }
+      }
+
+      // Update only the genre_tags column.
+      const result = await pool.query(
+        `UPDATE library_books
+         SET genre_tags = $1
+         WHERE id = $2
+         RETURNING id, genre_tags`,
+        [genre_tags, id]
+      );
+
+      if (result.rows.length === 0) {
+        return res.status(404).json({
+          error: "Book not found.",
+        });
+      }
+
+      return res.json({
+        message: "Book tags updated successfully.",
+        book: result.rows[0],
+      });
+
+    } catch (error) {
+      console.error("Update public-book tags error:", error);
+
+      return res.status(500).json({
+        error: "Failed to update book tags.",
+      });
+    }
+  }
+);
+
 /* ---------------- EXISTING PUBLIC-BOOK LIST ---------------- */
 
 app.get("/books", async (req, res) => {
@@ -507,6 +625,24 @@ app.get("/books", async (req, res) => {
 
     return res.status(500).json({
       error: "Failed to fetch books",
+    });
+  }
+});
+
+/*=============== FETCH APPROVED GENRE TAGS ================ */
+app.get("/genre-tags",async(req,res)=>{
+  try{
+    const result=await pool.query(
+      `SELECT id,name,tag_group
+      FROM public.genre_tag_catalog
+      ORDER BY tag_group ASC,name ASC`
+    );
+    return res.json(result.rows);
+  }
+  catch (error){
+    console.error("Genre tags fetch error:",error);
+    return res.status(500).json({
+      error:"Failed to fetch approved genre tags.",
     });
   }
 });
@@ -549,6 +685,38 @@ async function requireSupabaseUser(req, res, next) {
 
     return res.status(401).json({
       error: "Unable to verify your session.",
+    });
+  }
+}
+
+/*----------------- AUTHORIZE ADMIN REQUEST -------------------*/
+async function requireAdmin(req,res,next){
+  try{
+    const userId=req.supabaseUser?.id;
+    if(!userId){
+      return res.status(403).json({
+        error:"Administrator access required.",
+      });
+    }
+    const {data:profile, error:profileError}=await supabase
+    .from("profiles")
+    .select("role")
+    .eq("id",userId)
+    .maybeSingle();
+    if(profileError){
+      throw profileError;
+    }
+    if(!profile||profile.role!=="admin"){
+      return res.status(403).json({
+        error:"You are not authorized to perform this action.",
+      });
+    }
+    return next();
+  }
+  catch(error){
+    console.error("Admin authorization error:",error);
+    return res.status(500).json({
+      error:"Could not verify administrator permissions.",
     });
   }
 }
