@@ -921,28 +921,6 @@ const statNumberStyle={
   fontSize:"30px",
   marginBottom:0
 };
-const pageStyle = {
-  minHeight: "100vh",
-  background:
-    "linear-gradient(to bottom right, #0f172a, #1e293b)",
-  display: "flex",
-  justifyContent: "center",
-  alignItems: "center",
-  padding: "30px",
-};
-const cardStyle = {
-  width: "420px",
-  background: "rgba(255,255,255,0.08)",
-  backdropFilter: "blur(10px)",
-  borderRadius: "24px",
-  padding: "40px",
-  border: "1px solid rgba(255,255,255,0.1)",
-};
-const titleStyle = {
-  color: "#f8d49d",
-  marginBottom: "30px",
-  textAlign: "center",
-};
 const inputStyle = {
   width: "100%",
   padding: "14px",
@@ -973,17 +951,6 @@ const labelStyle={
   marginBottom:"8px",
   marginTop:"12px",
   fontSize:"14px",
-};
-const logoutButtonStyle={
-  display:"block",
-  margin:"0 auto 25px",
-  padding:"10px 24px",
-  border:"1px solid #a47148",
-  borderRadius:"14px",
-  background:"transparent",
-  color:"#f8e7c7",
-  cursor:"pointer",
-  fontFamily:"Georgia, serif",
 };
 
 export default AdminDashboard;

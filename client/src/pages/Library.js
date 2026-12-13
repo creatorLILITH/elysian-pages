@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import fictionGenreImage from "../assets/Golden Moonlit Castle and Stardust Dragon.png";
 import nonFictionGenreImage from "../assets/Mystical Celestial Scholar’s Still Life.png";
 import technologyGenreImage from "../assets/Golden Science and Education Emblem.png";
-import { GENRE_TAXONOMY,MAIN_GENRES } from "../data/books";
+import { GENRE_TAXONOMY } from "../data/books";
 
 function Library() {
   const navigate = useNavigate();
