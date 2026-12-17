@@ -3,11 +3,15 @@ const express = require("express");
 const cors = require("cors");
 const multer = require("multer");
 const path = require("path");
+require("dotenv").config({ path: [path.join(__dirname, ".env.local"), path.join(__dirname, ".env")] });
 const crypto = require("crypto");
 const pool = require("./db");
 const app = express();
 const bcrypt = require("bcrypt");
+const { Readable } = require("stream");
+const { pipeline } = require("stream/promises");
 const { createClient } = require("@supabase/supabase-js");
+const { DeepgramClient } = require("@deepgram/sdk");
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
@@ -16,7 +20,15 @@ const supabase = createClient(
 
 /* ---------------- MIDDLEWARE ---------------- */
 
-app.use(cors());
+/* Comma-separated list of allowed browser origins. When it is unset the
+   middleware keeps its previous permissive behaviour, so an existing deploy
+   (Netlify client, onrender backend) is not broken by adding the variable. */
+const CORS_ORIGINS = (process.env.CORS_ORIGINS || "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+app.use(cors(CORS_ORIGINS.length > 0 ? { origin: CORS_ORIGINS } : undefined));
 app.use(express.json());
 
 /* Serve uploaded files */
@@ -675,6 +687,9 @@ async function requireSupabaseUser(req, res, next) {
       });
     }
 
+    // Per-request state: `req` is never shared between concurrent requests,
+    // so this assignment cannot race. The rule only sees the `await` above.
+    // eslint-disable-next-line require-atomic-updates
     req.supabaseUser = data.user;
     return next();
   } catch (error) {
@@ -920,11 +935,16 @@ app.get(
 
       if (signedError) throw signedError;
 
-      const {
-        storage_path,
-        user_id,
-        ...safeBook
-      } = book;
+      /* Explicit allow-list: never leak storage_path or user_id. */
+      const safeBook = {
+        id: book.id,
+        title: book.title,
+        author: book.author,
+        file_name: book.file_name,
+        file_type: book.file_type,
+        file_size: book.file_size,
+        created_at: book.created_at,
+      };
 
       return res.json({
         book: {
@@ -1070,6 +1090,152 @@ app.get("/dictionary/:word", async (req, res) => {
 
 app.get("/", (req, res) => {
   res.send("Backend is working");
+});
+
+/* ============================================================
+   TEXT TO SPEECH (Deepgram Flux TTS)
+   The mic button in the reader streams one narration chunk per
+   request. Audio bytes are piped straight through as Deepgram
+   generates them, so playback can start before synthesis ends.
+   Requires a signed-in user so the API key is never exposed and
+   cannot be used by anonymous visitors.
+   ============================================================ */
+
+const DEEPGRAM_API_KEY = process.env.DEEPGRAM_API_KEY;
+const DEEPGRAM_TTS_MODEL = process.env.DEEPGRAM_TTS_MODEL || "flux-cole-en";
+const DEEPGRAM_TTS_SPEED = Number(process.env.DEEPGRAM_TTS_SPEED || 1);
+const DEEPGRAM_TTS_EXPRESSIVITY = Number(
+  process.env.DEEPGRAM_TTS_EXPRESSIVITY || 0
+);
+
+/* Deepgram rejects more than 2000 characters per batch request. */
+const MAX_TTS_CHARS = 2000;
+
+/*
+ * Per-user narration budget. One request is one short chunk of speech
+ * (tens of seconds of audio), so the default allowance is far above normal
+ * reading while still capping what a single account can spend.
+ */
+const TTS_RATE_WINDOW_MS = Number(
+  process.env.TTS_RATE_WINDOW_MS || 5 * 60 * 1000
+);
+const TTS_RATE_MAX = Number(process.env.TTS_RATE_MAX || 60);
+const TTS_RATE_USERS_MAX = 1000;
+
+const ttsUsage = new Map();
+
+function checkTtsRateLimit(userId, now = Date.now()) {
+  if (ttsUsage.size > TTS_RATE_USERS_MAX) {
+    for (const [id, usage] of ttsUsage) {
+      if (now - usage.windowStart >= TTS_RATE_WINDOW_MS) {
+        ttsUsage.delete(id);
+      }
+    }
+  }
+
+  const usage = ttsUsage.get(userId);
+
+  if (!usage || now - usage.windowStart >= TTS_RATE_WINDOW_MS) {
+    ttsUsage.set(userId, { windowStart: now, count: 1 });
+
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  if (usage.count >= TTS_RATE_MAX) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.ceil(
+        (usage.windowStart + TTS_RATE_WINDOW_MS - now) / 1000
+      ),
+    };
+  }
+
+  usage.count += 1;
+
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+let deepgram = null;
+
+function getDeepgram() {
+  if (!DEEPGRAM_API_KEY) {
+    return null;
+  }
+  if (!deepgram) {
+    deepgram = new DeepgramClient({ apiKey: DEEPGRAM_API_KEY });
+  }
+  return deepgram;
+}
+
+app.post("/tts", requireSupabaseUser, async (req, res) => {
+  const text =
+    typeof req.body?.text === "string" ? req.body.text.trim() : "";
+
+  if (!text) {
+    return res.status(400).json({
+      error: "No text was provided to narrate.",
+    });
+  }
+
+  if (text.length > MAX_TTS_CHARS) {
+    return res.status(413).json({
+      error: `Narration is limited to ${MAX_TTS_CHARS} characters per request.`,
+    });
+  }
+
+  const client = getDeepgram();
+
+  if (!client) {
+    console.error("Text to speech error: DEEPGRAM_API_KEY is not set.");
+
+    return res.status(503).json({
+      error: "Narration is not configured on the server.",
+    });
+  }
+
+  const rateLimit = checkTtsRateLimit(req.supabaseUser.id);
+
+  if (!rateLimit.allowed) {
+    res.setHeader("Retry-After", String(rateLimit.retryAfterSeconds));
+
+    return res.status(429).json({
+      error: `Narration limit reached. Try again in ${rateLimit.retryAfterSeconds} seconds.`,
+    });
+  }
+
+  const requestedSpeed = Number(req.body?.speed);
+  const speed =
+    Number.isFinite(requestedSpeed) && requestedSpeed >= 0.5 && requestedSpeed <= 1.5
+      ? requestedSpeed
+      : DEEPGRAM_TTS_SPEED;
+
+  try {
+    const audio = await client.speak.v2.audio.generate({
+      model: DEEPGRAM_TTS_MODEL,
+      text,
+      encoding: "mp3",
+      speed,
+      expressivity: DEEPGRAM_TTS_EXPRESSIVITY,
+    });
+
+    res.status(200);
+    res.setHeader("Content-Type", "audio/mpeg");
+    res.setHeader("Cache-Control", "no-store");
+    /* Keep reverse proxies (nginx, Render) from buffering the stream. */
+    res.setHeader("X-Accel-Buffering", "no");
+
+    await pipeline(Readable.fromWeb(audio.stream()), res);
+  } catch (error) {
+    console.error("Text to speech error:", error?.message || error);
+
+    if (!res.headersSent) {
+      return res.status(502).json({
+        error: "Could not generate narration for this passage.",
+      });
+    }
+
+    res.destroy(error);
+  }
 });
 
 /* ---------------- START SERVER ---------------- */

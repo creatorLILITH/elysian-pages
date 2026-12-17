@@ -1,13 +1,58 @@
-import { useState } from "react";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { Document, Page, pdfjs } from "react-pdf";
 import "react-pdf/dist/Page/TextLayer.css"
 import "react-pdf/dist/Page/AnnotationLayer.css";
 //Use the PDF.js worker version bundled with react-pdf
 pdfjs.GlobalWorkerOptions.workerSrc=`https://unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
-function PDFViewer({fileUrl,readerTheme,readerThemes,book,setHighlights,
-  onDictionaryOpen,}){
+const PDFViewer = forwardRef(function PDFViewer({fileUrl,readerTheme,readerThemes,book,setHighlights,
+  onDictionaryOpen,},ref){
   const [numPages,setNumPages]=useState(null);
   const [pageNumber,setPageNumber]=useState(1);
+  const pdfDocumentRef=useRef(null);
+  const pageNumberRef=useRef(1);
+  const numPagesRef=useRef(null);
+  useEffect(()=>{
+    pageNumberRef.current=pageNumber;
+  },[pageNumber]);
+  /* Plain text of one page, for the narration button. */
+  const readPageText=useCallback(async(pdf,page)=>{
+    if(!pdf||!page){
+      return "";
+    }
+    try{
+      const pdfPage=await pdf.getPage(page);
+      const content=await pdfPage.getTextContent();
+      let text="";
+      content.items.forEach((item)=>{
+        text+=item.str||"";
+        text+=item.hasEOL?"\n":" ";
+      });
+      return text.trim();
+    }
+    catch(error){
+      console.error("PDF text extraction error:",error);
+      return "";
+    }
+  },[]);
+  useImperativeHandle(ref,()=>({
+    async getText(){
+      return readPageText(pdfDocumentRef.current,pageNumberRef.current);
+    },
+    async nextText(){
+      const pdf=pdfDocumentRef.current;
+      const total=numPagesRef.current;
+      const nextPage=pageNumberRef.current+1;
+      if(!pdf||!total||nextPage>total){
+        return "";
+      }
+      pageNumberRef.current=nextPage;
+      setPageNumber(nextPage);
+      if(book?.id){
+        localStorage.setItem(`pdf-page-${book.id}`,String(nextPage));
+      }
+      return readPageText(pdf,nextPage);
+    },
+  }),[book,readPageText]);
   const [selectedText,setSelectedText]=useState("");
   const [selectedRange, setSelectedRange]=useState(null);
   const [showColorPicker,setShowColorPicker]=useState(false)
@@ -16,11 +61,15 @@ function PDFViewer({fileUrl,readerTheme,readerThemes,book,setHighlights,
     top:0,
     left:0,
   });
-  const onDocumentLoadSuccess=({numPages})=>{
+  const onDocumentLoadSuccess=(pdf)=>{
+    const {numPages}=pdf;
+    pdfDocumentRef.current=pdf;
+    numPagesRef.current=numPages;
     setNumPages(numPages);
     const savedPage=Number(localStorage.getItem(`pdf-page-${book?.id}`));
     const restoredPage=Number.isInteger(savedPage)&& savedPage>=1
     ?Math.min(savedPage,numPages):1;
+    pageNumberRef.current=restoredPage;
     setPageNumber(restoredPage);
   };
   const handleTextSelection=()=>{
@@ -272,6 +321,6 @@ const restorePdfHighlights=()=>{
       </div>
     </div>
   );
-}
+});
 
 export default PDFViewer;

@@ -1,7 +1,8 @@
 import { useLocation } from "react-router-dom";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import EPUBViewer from "../components/EPUBViewer";
 import PDFViewer from "../components/PDFViewer";
+import NarrationButton from "../components/NarrationButton";
 import BookmarkSection from "../components/BookmarkSection";
 import NotesSection from "../components/NotesSection";
 import ReaderToolbar from "../components/ReaderToolbar";
@@ -213,27 +214,12 @@ function Reader() {
 
   }, [darkMode, fontSize]);
 
-  /* BOOK NOT FOUND */
-
-  if (!book) {
-
-    return (
-
-      <div style={{ padding: "20px" }}>
-        <h2>Book data not found.</h2>
-      </div>
-
-    );
-
-  }
-
-
   /* FILE URL */
 
   const rawUrl =
-    book.file_url ||
-    book.fileurl ||
-    book.fileUrl;
+    book?.file_url ||
+    book?.fileurl ||
+    book?.fileUrl;
 
   const fileUrl = rawUrl
     ? rawUrl.startsWith("http")
@@ -244,8 +230,8 @@ function Reader() {
   // Prefer the explicit file type supplied by the backend.
   // Fall back to the URL pathname for existing public-library books.
   const declaredFileType = (
-    book.file_type ||
-    book.fileType ||
+    book?.file_type ||
+    book?.fileType ||
     ""
   ).toLowerCase();
 
@@ -266,6 +252,123 @@ function Reader() {
   const isEPUB =
     declaredFileType === "epub" ||
     (!declaredFileType && filePath.endsWith(".epub"));
+
+  /* NARRATION (TEXT TO SPEECH) */
+
+  const epubRenditionRef = useRef(null);
+  const pdfViewerRef = useRef(null);
+  const lastNarratedTextRef = useRef("");
+
+  const handleRenditionReady = useCallback((rendition) => {
+    epubRenditionRef.current = rendition;
+  }, []);
+
+  /* The current chapter (EPUB) or spread of pages (PDF) as plain text. */
+  const readEpubText = useCallback(() => {
+    const rendition = epubRenditionRef.current;
+
+    if (!rendition) {
+      return "";
+    }
+
+    const contents = rendition.getContents?.() || [];
+
+    return contents
+      .map((content) => {
+        const body = content?.document?.body;
+
+        if (!body) {
+          return "";
+        }
+
+        return body.innerText || body.textContent || "";
+      })
+      .join("\n\n")
+      .trim();
+  }, []);
+
+  const getNarrationText = useCallback(async () => {
+    let text = "";
+
+    if (isEPUB) {
+      text = readEpubText();
+    } else if (isPDF) {
+      text = (await pdfViewerRef.current?.getText?.()) || "";
+    } else {
+      text = book?.content || "";
+    }
+
+    lastNarratedTextRef.current = text;
+
+    return text;
+  }, [book, isEPUB, isPDF, readEpubText]);
+
+  /*
+   * Called when a chapter or page has been read to the end, so narration
+   * carries on through the book instead of stopping at the first page.
+   * Returns null once the book is finished.
+   */
+  const getNextNarrationText = useCallback(async () => {
+    if (isEPUB) {
+      const rendition = epubRenditionRef.current;
+
+      if (!rendition) {
+        return null;
+      }
+
+      const previous = lastNarratedTextRef.current;
+
+      try {
+        await rendition.next();
+      } catch {
+        return null;
+      }
+
+      /* Wait for the next section to render before reading it. */
+      const deadline = Date.now() + 2500;
+
+      while (Date.now() < deadline) {
+        const text = readEpubText();
+
+        if (text && text !== previous) {
+          lastNarratedTextRef.current = text;
+          return text;
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+
+      return null;
+    }
+
+    if (isPDF) {
+      const text = (await pdfViewerRef.current?.nextText?.()) || "";
+
+      if (!text) {
+        return null;
+      }
+
+      lastNarratedTextRef.current = text;
+
+      return text;
+    }
+
+    return null;
+  }, [isEPUB, isPDF, readEpubText]);
+
+  /* BOOK NOT FOUND */
+
+  if (!book) {
+
+    return (
+
+      <div style={{ padding: "20px" }}>
+        <h2>Book data not found.</h2>
+      </div>
+
+    );
+
+  }
 
   /* ADD BOOKMARK */
 
@@ -424,6 +527,7 @@ return (
         {/* PDF VIEWER */}
         {isPDF && (
           <PDFViewer fileUrl={fileUrl} 
+          ref={pdfViewerRef}
           readerTheme={readerTheme}
           readerThemes={readerThemes}
           book={book}
@@ -444,6 +548,7 @@ return (
           >
             <EPUBViewer
               fileUrl={fileUrl}
+              onRenditionReady={handleRenditionReady}
               locationState={locationState}
               setLocationState={setLocationState}
               book={book}
@@ -684,6 +789,13 @@ return (
       )}
 
     </div>
+
+    {/* FLOATING NARRATION BUTTON */}
+    <NarrationButton
+      getText={getNarrationText}
+      getNextText={getNextNarrationText}
+      theme={readerThemes[readerTheme]}
+    />
   </div>
 );
 }
