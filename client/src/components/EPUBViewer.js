@@ -3,6 +3,7 @@ import { useRef, useState ,useEffect, useCallback } from "react";
 
 function EPUBViewer({
   fileUrl,
+  onRenditionReady,
   locationState,
   setLocationState,
   book,
@@ -22,6 +23,9 @@ function EPUBViewer({
   const renditionRef = useRef(null);
   const bookRef = useRef(null);
   const readerContainerRef = useRef(null);
+  useEffect(() => () => {
+    onRenditionReady?.(null);
+  }, [onRenditionReady]);
   useEffect(() => {
   const container = readerContainerRef.current;
   if (!container) return;
@@ -282,6 +286,7 @@ useEffect(() => {
 
         getRendition={(rendition)=>{
           renditionRef.current=rendition;
+          onRenditionReady?.(rendition);
           setRemoveHighlight(()=>(cfi)=>{
             rendition.annotations.remove(cfi,"highlight");
           });

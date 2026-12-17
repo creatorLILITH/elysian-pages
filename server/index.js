@@ -8,7 +8,10 @@ const crypto = require("crypto");
 const pool = require("./db");
 const app = express();
 const bcrypt = require("bcrypt");
+const { Readable } = require("stream");
+const { pipeline } = require("stream/promises");
 const { createClient } = require("@supabase/supabase-js");
+const { DeepgramClient } = require("@deepgram/sdk");
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
@@ -1071,6 +1074,98 @@ app.get("/dictionary/:word", async (req, res) => {
 
 app.get("/", (req, res) => {
   res.send("Backend is working");
+});
+
+/* ============================================================
+   TEXT TO SPEECH (Deepgram Flux TTS)
+   The mic button in the reader streams one narration chunk per
+   request. Audio bytes are piped straight through as Deepgram
+   generates them, so playback can start before synthesis ends.
+   Requires a signed-in user so the API key is never exposed and
+   cannot be used by anonymous visitors.
+   ============================================================ */
+
+const DEEPGRAM_API_KEY = process.env.DEEPGRAM_API_KEY;
+const DEEPGRAM_TTS_MODEL = process.env.DEEPGRAM_TTS_MODEL || "flux-cole-en";
+const DEEPGRAM_TTS_SPEED = Number(process.env.DEEPGRAM_TTS_SPEED || 1);
+const DEEPGRAM_TTS_EXPRESSIVITY = Number(
+  process.env.DEEPGRAM_TTS_EXPRESSIVITY || 0
+);
+
+/* Deepgram rejects more than 2000 characters per batch request. */
+const MAX_TTS_CHARS = 2000;
+
+let deepgram = null;
+
+function getDeepgram() {
+  if (!DEEPGRAM_API_KEY) {
+    return null;
+  }
+  if (!deepgram) {
+    deepgram = new DeepgramClient({ apiKey: DEEPGRAM_API_KEY });
+  }
+  return deepgram;
+}
+
+app.post("/tts", requireSupabaseUser, async (req, res) => {
+  const text =
+    typeof req.body?.text === "string" ? req.body.text.trim() : "";
+
+  if (!text) {
+    return res.status(400).json({
+      error: "No text was provided to narrate.",
+    });
+  }
+
+  if (text.length > MAX_TTS_CHARS) {
+    return res.status(413).json({
+      error: `Narration is limited to ${MAX_TTS_CHARS} characters per request.`,
+    });
+  }
+
+  const client = getDeepgram();
+
+  if (!client) {
+    console.error("Text to speech error: DEEPGRAM_API_KEY is not set.");
+
+    return res.status(503).json({
+      error: "Narration is not configured on the server.",
+    });
+  }
+
+  const requestedSpeed = Number(req.body?.speed);
+  const speed =
+    Number.isFinite(requestedSpeed) && requestedSpeed >= 0.5 && requestedSpeed <= 1.5
+      ? requestedSpeed
+      : DEEPGRAM_TTS_SPEED;
+
+  try {
+    const audio = await client.speak.v2.audio.generate({
+      model: DEEPGRAM_TTS_MODEL,
+      text,
+      encoding: "mp3",
+      speed,
+      expressivity: DEEPGRAM_TTS_EXPRESSIVITY,
+    });
+
+    res.status(200);
+    res.setHeader("Content-Type", "audio/mpeg");
+    res.setHeader("Cache-Control", "no-store");
+    /* Keep reverse proxies (nginx, Render) from buffering the stream. */
+    res.setHeader("X-Accel-Buffering", "no");
+
+    await pipeline(Readable.fromWeb(audio.stream()), res);
+  } catch (error) {
+    console.error("Text to speech error:", error?.message || error);
+
+    if (!res.headersSent) {
+      return res.status(502).json({
+        error: "Could not generate narration for this passage.",
+      });
+    }
+
+    res.destroy(error);
+  }
 });
 
 /* ---------------- START SERVER ---------------- */
