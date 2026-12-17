@@ -25,3 +25,5 @@ Thumbs.db
 .vscode/
 
 server/uploads/
+# Bun lockfiles (npm lockfiles are the committed source of truth)
+bun.lock

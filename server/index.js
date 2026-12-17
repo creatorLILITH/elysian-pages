@@ -20,7 +20,15 @@ const supabase = createClient(
 
 /* ---------------- MIDDLEWARE ---------------- */
 
-app.use(cors());
+/* Comma-separated list of allowed browser origins. When it is unset the
+   middleware keeps its previous permissive behaviour, so an existing deploy
+   (Netlify client, onrender backend) is not broken by adding the variable. */
+const CORS_ORIGINS = (process.env.CORS_ORIGINS || "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+app.use(cors(CORS_ORIGINS.length > 0 ? { origin: CORS_ORIGINS } : undefined));
 app.use(express.json());
 
 /* Serve uploaded files */
@@ -679,6 +687,9 @@ async function requireSupabaseUser(req, res, next) {
       });
     }
 
+    // Per-request state: `req` is never shared between concurrent requests,
+    // so this assignment cannot race. The rule only sees the `await` above.
+    // eslint-disable-next-line require-atomic-updates
     req.supabaseUser = data.user;
     return next();
   } catch (error) {
@@ -924,11 +935,16 @@ app.get(
 
       if (signedError) throw signedError;
 
-      const {
-        storage_path,
-        user_id,
-        ...safeBook
-      } = book;
+      /* Explicit allow-list: never leak storage_path or user_id. */
+      const safeBook = {
+        id: book.id,
+        title: book.title,
+        author: book.author,
+        file_name: book.file_name,
+        file_type: book.file_type,
+        file_size: book.file_size,
+        created_at: book.created_at,
+      };
 
       return res.json({
         book: {
@@ -1095,6 +1111,50 @@ const DEEPGRAM_TTS_EXPRESSIVITY = Number(
 /* Deepgram rejects more than 2000 characters per batch request. */
 const MAX_TTS_CHARS = 2000;
 
+/*
+ * Per-user narration budget. One request is one short chunk of speech
+ * (tens of seconds of audio), so the default allowance is far above normal
+ * reading while still capping what a single account can spend.
+ */
+const TTS_RATE_WINDOW_MS = Number(
+  process.env.TTS_RATE_WINDOW_MS || 5 * 60 * 1000
+);
+const TTS_RATE_MAX = Number(process.env.TTS_RATE_MAX || 60);
+const TTS_RATE_USERS_MAX = 1000;
+
+const ttsUsage = new Map();
+
+function checkTtsRateLimit(userId, now = Date.now()) {
+  if (ttsUsage.size > TTS_RATE_USERS_MAX) {
+    for (const [id, usage] of ttsUsage) {
+      if (now - usage.windowStart >= TTS_RATE_WINDOW_MS) {
+        ttsUsage.delete(id);
+      }
+    }
+  }
+
+  const usage = ttsUsage.get(userId);
+
+  if (!usage || now - usage.windowStart >= TTS_RATE_WINDOW_MS) {
+    ttsUsage.set(userId, { windowStart: now, count: 1 });
+
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  if (usage.count >= TTS_RATE_MAX) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.ceil(
+        (usage.windowStart + TTS_RATE_WINDOW_MS - now) / 1000
+      ),
+    };
+  }
+
+  usage.count += 1;
+
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
 let deepgram = null;
 
 function getDeepgram() {
@@ -1130,6 +1190,16 @@ app.post("/tts", requireSupabaseUser, async (req, res) => {
 
     return res.status(503).json({
       error: "Narration is not configured on the server.",
+    });
+  }
+
+  const rateLimit = checkTtsRateLimit(req.supabaseUser.id);
+
+  if (!rateLimit.allowed) {
+    res.setHeader("Retry-After", String(rateLimit.retryAfterSeconds));
+
+    return res.status(429).json({
+      error: `Narration limit reached. Try again in ${rateLimit.retryAfterSeconds} seconds.`,
     });
   }
 

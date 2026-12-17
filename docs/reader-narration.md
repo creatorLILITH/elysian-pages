@@ -75,8 +75,9 @@ Measured on the reference machine against `/v2/speak` with `flux-cole-en`:
 
 | File | Role |
 | --- | --- |
-| `server/index.js` | `POST /tts` route: auth, validation, Deepgram call, byte streaming |
-| `client/src/hooks/useNarration.js` | Chunking, fetching, MSE player, blob fallback, pause/resume/stop |
+| `server/index.js` | `POST /tts` route: auth, validation, rate limit, Deepgram call, byte streaming |
+| `client/src/utils/narrationChunks.js` | Pure sentence chunker (unit tested) |
+| `client/src/hooks/useNarration.js` | Fetching, MSE player, blob fallback, pause/resume/stop |
 | `client/src/components/NarrationButton.js` | Floating mic button and status pill |
 | `client/src/pages/Reader.js` | Owns the narration text sources, renders the button |
 | `client/src/components/EPUBViewer.js` | Reports the epub.js `rendition` upwards |
@@ -106,10 +107,27 @@ Response: `200` with `Content-Type: audio/mpeg`, streamed in chunks.
 | `400` | Empty `text` |
 | `401` | Missing or expired Supabase session |
 | `413` | `text` longer than 2000 characters |
+| `429` | Per-user narration budget exhausted; the response carries `Retry-After` |
 | `502` | Deepgram rejected the request (bad model string, quota, outage) |
 | `503` | `DEEPGRAM_API_KEY` is not set on the server |
 
 `GET` on the route is not defined; only `POST` is served.
+
+### Abuse protection
+
+`/tts` spends money on every call, so the route counts requests per signed-in
+user in memory: `TTS_RATE_MAX` requests per `TTS_RATE_WINDOW_MS` (default 60 per
+5 minutes). One request is one short chunk of speech — tens of seconds of audio —
+so the default allowance is far above real reading while capping what a single
+account can spend. Expired windows are pruned once the map grows past 1000 users.
+Exceeding the budget returns `429` and the client shows the server's message in
+the status pill.
+
+`CORS_ORIGINS` is a comma-separated allow-list for the API. When it is **unset**
+the middleware keeps the previous permissive behaviour, so adding the variable
+cannot break an existing deployment; set it (for example
+`CORS_ORIGINS=https://elysian-pages.netlify.app,http://localhost:3000`) to restrict
+which browsers may call the API.
 
 ## Configuration
 
@@ -121,6 +139,9 @@ Response: `200` with `Content-Type: audio/mpeg`, streamed in chunks.
 | `DEEPGRAM_TTS_MODEL` | `flux-cole-en` | Any `flux-{voice}-{language}` string, e.g. `flux-sienna-en`, `flux-warren-en`. |
 | `DEEPGRAM_TTS_SPEED` | `1` | Speech rate, 0.5–1.5. |
 | `DEEPGRAM_TTS_EXPRESSIVITY` | `0` | Delivery register, `-2` calm to `2` animated. |
+| `TTS_RATE_MAX` | `60` | Narration requests allowed per user per window. |
+| `TTS_RATE_WINDOW_MS` | `300000` | Length of that window in milliseconds. |
+| `CORS_ORIGINS` | unset | Comma-separated allowed browser origins. Unset keeps the previous permissive behaviour. |
 
 `client/.env.local` (see `client/.env.example`):
 
@@ -163,6 +184,12 @@ Plumbing:
 `useNarration({ getText, getNextText })` returns
 `{ status, error, start, pause, resume, stop, toggle }` where `status` is one of
 `idle`, `preparing`, `playing`, `paused`, `error`.
+
+The chunker lives in `client/src/utils/narrationChunks.js` and is covered by
+`narrationChunks.test.js` (`npm test` in `client/`), which pins the contract the
+API enforces: no chunk above `MAX_CHUNK_CHARS` (1500, under Deepgram's 2000 limit),
+a short `FIRST_CHUNK_CHARS` opening chunk, and no dropped or duplicated words
+when a sentence has to be hard split.
 
 *MP3 in MSE path* (`MediaSource.isTypeSupported("audio/mpeg")`):
 
@@ -243,6 +270,7 @@ while `buffered.end(0)` stays ahead of it.
 | Pill shows "Please sign in to listen to this book." | No Supabase session; sign in or refresh |
 | Pill shows "Narration is not configured on the server." | `DEEPGRAM_API_KEY` missing from the server process (restart after editing `.env.local`) |
 | Pill shows "Could not generate narration for this passage." | Deepgram rejected the request: check the model string, key validity, or quota |
+| Pill shows "Narration limit reached. Try again in N seconds." | Per-user budget hit; raise `TTS_RATE_MAX`/`TTS_RATE_WINDOW_MS` on the server if the default is too strict |
 | Pill shows "Narration is unavailable right now." | Backend unreachable or returned a non-JSON error; check `REACT_APP_API_URL` and that the server is running |
 | Nothing happens on click, no status pill | Text source is empty for that view; try a text page or chapter |
 | Status reads "Reading aloud" but there is no sound | Autoplay blocked because playback was not started by a real click; press the button again |

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { supabase } from "../supabase";
+import { splitIntoChunks } from "../utils/narrationChunks";
 
 /*
  * Reader narration (text to speech).
@@ -21,109 +22,11 @@ export const API_BASE_URL =
     ? "https://elysian-pages.onrender.com"
     : "http://localhost:5000");
 
-/* Deepgram rejects batch requests above 2000 characters. */
-const MAX_CHUNK_CHARS = 1500;
-
-/* The opening chunk is deliberately short so speech starts quickly. */
-const FIRST_CHUNK_CHARS = 220;
-
 const MSE_MIME = "audio/mpeg";
 
 /* Keep the media buffer from growing without limit across a long book. */
 const PRUNE_AFTER_SECONDS = 90;
 const PRUNE_KEEP_SECONDS = 45;
-
-function splitSentences(text) {
-  const matches = text.match(/[^.!?…]+[.!?…]+[")'\]”’]*\s*/g);
-
-  if (!matches) {
-    return [text];
-  }
-
-  const matched = matches.join("");
-  const remainder = text.slice(matched.length);
-
-  return remainder.trim() ? [...matches, remainder] : matches;
-}
-
-function hardSplit(sentence, maxChars) {
-  const pieces = [];
-  let current = "";
-
-  for (const word of sentence.split(" ")) {
-    if (current && current.length + word.length + 1 > maxChars) {
-      pieces.push(current);
-      current = word;
-    } else {
-      current = current ? `${current} ${word}` : word;
-    }
-  }
-
-  if (current) {
-    pieces.push(current);
-  }
-
-  return pieces;
-}
-
-/* Split a passage into chunks that stay under the API limit. */
-export function splitIntoChunks(text, firstChunkChars = FIRST_CHUNK_CHARS) {
-  const normalized = String(text || "")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  if (!normalized) {
-    return [];
-  }
-
-  const chunks = [];
-  let current = "";
-  let limit = firstChunkChars;
-
-  const push = () => {
-    if (current.trim()) {
-      chunks.push(current.trim());
-    }
-    current = "";
-    limit = MAX_CHUNK_CHARS;
-  };
-
-  for (const sentence of splitSentences(normalized)) {
-    const trimmed = sentence.trim();
-
-    if (!trimmed) {
-      continue;
-    }
-
-    if (trimmed.length > MAX_CHUNK_CHARS) {
-      push();
-
-      for (const piece of hardSplit(trimmed, MAX_CHUNK_CHARS)) {
-        if (current && current.length + piece.length + 1 > limit) {
-          push();
-        }
-
-        current = current ? `${current} ${piece}` : piece;
-      }
-
-      continue;
-    }
-
-    if (current && current.length + trimmed.length + 1 > limit) {
-      push();
-    }
-
-    current = current ? `${current} ${trimmed}` : trimmed;
-
-    if (current.length >= limit) {
-      push();
-    }
-  }
-
-  push();
-
-  return chunks;
-}
 
 function supportsMediaSource() {
   return (
