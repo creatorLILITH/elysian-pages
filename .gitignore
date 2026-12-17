@@ -10,6 +10,9 @@ node_modules/
 # Logs
 *.log
 
+# Supabase CLI scratch files
+supabase/.temp/
+
 # Build folders
 build/
 dist/
